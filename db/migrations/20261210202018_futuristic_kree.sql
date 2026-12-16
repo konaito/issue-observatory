@@ -1,0 +1,1 @@
+CREATE INDEX `items_state_updated_idx` ON `items` (`state`,`updated_at`);

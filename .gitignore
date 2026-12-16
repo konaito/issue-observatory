@@ -1,0 +1,13 @@
+node_modules
+dist
+.env
+.env.*
+.void/
+.cloudflare/
+.wrangler/
+.void-wrangler.jsonc
+artifacts/
+.DS_Store
+.private-values
+observatory.config.json
+void.lock.json

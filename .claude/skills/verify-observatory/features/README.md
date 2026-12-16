@@ -1,0 +1,12 @@
+# issue-observatory の機能の地図
+
+| 機能 | ファイル | 台本 |
+| --- | --- | --- |
+| webhook の受け口（署名、追記、重複、対象外のアカウント） | [webhook-intake.md](webhook-intake.md) | local.sh、minimal-local.sh（対象外のアカウント） |
+| 一覧（open とすべて） | [item-list.md](item-list.md) | local.sh |
+| 1件の履歴 | [item-history.md](item-history.md) | local.sh |
+| 統計（日ごと、close までの時間、open の残り、repo と actor の内訳） | [stats.md](stats.md) | local.sh |
+| Access の門 | [access-gate.md](access-gate.md) | 手で |
+| issue と PR の繋がり（links、/api/links、埋め戻し） | [links-api.md](links-api.md) | local.sh、minimal-local.sh（埋め戻しは手で） |
+| 全 repo の issue（/api/items、item_meta、transferred、埋め戻し） | [items-api.md](items-api.md) | local.sh（埋め戻しは手で） |
+| yonabe ラベルで Yonabe に PR を頼む（条件、やり直し、yonabe_requests、/item の表、PR を結ぶ） | [yonabe.md](yonabe.md) | yonabe-local.sh、minimal-local.sh（設定が無いとき） |

@@ -1,0 +1,16 @@
+{
+  "extends": "./.void/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx",
+    "lib": ["ES2022", "DOM"],
+    "types": ["void/env", "bun"],
+    "paths": { "@schema": ["./db/schema.ts"], "void/db": ["./.void/db.d.ts"] }
+  },
+  "include": ["src", "routes", "middleware", "db", "env.ts", "lib", "scripts", "test", "void.config.ts"]
+}

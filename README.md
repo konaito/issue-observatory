@@ -1,0 +1,484 @@
+# issue-observatory
+
+See the issues and pull requests of all your repositories, across your GitHub accounts, in one place. A GitHub App you create sends their webhooks to a Worker in your own Cloudflare account, and the Worker keeps them in a D1 database.
+
+- **You need** a GitHub account, a Cloudflare account with a domain in it, and [Bun](https://bun.sh). [Full list](#what-you-need)
+- **It costs** what Cloudflare charges for Workers and D1. Both have a free plan, which we have not tested. Workers Paid starts at $5 a month. [Details](#cost)
+- **The pages are in Japanese only** for now. So are the output of the scripts and most API error messages
+
+issue-observatory is an unofficial tool. It is not affiliated with, endorsed by, or supported by GitHub, Cloudflare, or Void.
+
+日本語: [README.ja.md](README.ja.md)
+
+## What it does
+
+- Lists open issues and pull requests from every repository the App is installed on, most recently updated first
+- Shows the history of one issue or pull request: each event, who caused it, and when it arrived
+- Shows [statistics](#pages): opened and closed per day, time to close, and counts by repository and by person or bot
+- Returns the same data as JSON from [`/api/items`](#apiitems), filtered by repository, state, label or assignee
+- Answers which pull requests mention an issue, and which issues a pull request mentions, from [`/api/links`](#apilinks)
+- Optionally, asks [Yonabe](https://github.com/konaito/yonabe) for a pull request when you put the label `yonabe` on an issue. [Setup](#asking-yonabe-for-a-pull-request)
+
+It only reads from GitHub. The App gets no write permission.
+
+## What you need
+
+| What | Notes |
+| --- | --- |
+| GitHub account | You create [your own GitHub App](#5-create-your-github-app). To install it on an organization, you need the right to install apps there |
+| Cloudflare account | Workers and D1 |
+| A domain in that Cloudflare account | The site gets a hostname in it, such as `observatory.example.com`. The hostname must not have a CNAME record yet |
+| Cloudflare Zero Trust | The free plan covers up to 50 users |
+| [Bun](https://bun.sh) and Git | |
+
+**Installing someone else's App does not work.** A GitHub App sends its webhooks to the one URL its owner set. If you install an App made by another person, your events go to their Worker and never reach yours. That is why you create your own.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  G[GitHub<br>your own App] -->|"POST /webhook/github<br>signed"| W[Worker<br>checks the signature]
+  B[Your browser] --> A[Cloudflare Access<br>login]
+  S[Your scripts<br>service token] --> A
+  A --> P[Worker<br>checks the login again]
+  W --> D[(D1)]
+  P --> D
+  W -.->|"label yonabe, optional"| Y[Yonabe]
+```
+
+It is a [Void](https://void.cloud) app. `lib/settings.ts` turns `observatory.config.json` into the Worker configuration. `POST /webhook/github` is the only path outside Cloudflare Access, and it accepts only requests signed with your webhook secret.
+
+## Install
+
+The order matters: Cloudflare Access comes before the first deployment, so that the login exists before the address does.
+
+The examples use `observatory.example.com`. Replace it with your hostname.
+
+### 1. Get the code
+
+```sh
+git clone https://github.com/konaito/issue-observatory.git
+cd issue-observatory
+bun install
+```
+
+### 2. Put Cloudflare Access in front
+
+Open **Zero Trust** in the [Cloudflare dashboard](https://dash.cloudflare.com/). The first time, it asks for a team name and a plan. Cloudflare asks for payment details even for the free plan, and says you will not be charged.
+
+1. **Choose how you log in.** Under **Integrations** > **Identity providers**, check that there is a login method you can use. New teams start with Cloudflare's own login. For a code by email, choose **Add new identity provider** > **One-time PIN**
+2. **Create a service token for deploying.** Under **Access controls** > **Service credentials** > **Service Tokens**, choose **Create Service Token**. Save the Client ID and the Client Secret. The secret is shown only once. `void deploy` uses it to check that the new version answers behind Access
+3. **Protect the whole hostname.** Under **Access controls** > **Applications**, choose **Create new application** > **Self-hosted and private** > **Add public hostname**. Enter `observatory.example.com` and leave the path empty. Give it two policies:
+
+   | Action | Include | For |
+   | --- | --- | --- |
+   | **Allow** | **Emails**: your address | You |
+   | **Service Auth** | **Service Token**: the token from step 2 | `void deploy` |
+
+4. **Copy the AUD tag.** Open the application with **Edit**. The **Application Audience (AUD) Tag** is under **Additional settings**
+5. **Let the webhook through.** Create a second self-hosted application for the same hostname with the path `webhook/github`. Give it one policy: action **Bypass**, include **Everyone**. Access uses the more specific path first, so only this path skips the login
+
+Access does not check or log requests to the bypassed path. The Worker does the checking there: it refuses anything without a valid signature, and every method other than `POST`.
+
+### 3. Write your settings
+
+Create `observatory.config.json` next to `package.json`:
+
+```json
+{
+  "name": "issue-observatory",
+  "accountId": "00000000000000000000000000000000",
+  "domain": "observatory.example.com",
+  "access": {
+    "teamDomain": "https://example.cloudflareaccess.com",
+    "aud": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "allowedAccounts": ["example"]
+}
+```
+
+- `accountId` is your Cloudflare account ID
+- `access.teamDomain` is `https://`, your team name, and `.cloudflareaccess.com`. The team name is shown in **Zero Trust** > **Settings**
+- `access.aud` is the AUD tag of the first application, not the webhook one
+- `allowedAccounts` lists the GitHub users and organizations to record. Events from any other account are dropped
+
+The file holds no secrets, and Git ignores it. `observatory.config.example.json` shows every key, and [Settings](#settings) explains them.
+
+### 4. Deploy
+
+Sign in to Cloudflare, then create a webhook secret and store it in the Worker. Keep the printed value for the next step.
+
+```sh
+bunx void connect --platform cloudflare
+WEBHOOK_SECRET=$(openssl rand -hex 32)
+echo "$WEBHOOK_SECRET"
+printf %s "$WEBHOOK_SECRET" | bunx void secret put GITHUB_WEBHOOK_SECRET
+```
+
+Then deploy with the service token from step 2:
+
+```sh
+export CF_ACCESS_CLIENT_ID='your Client ID'
+export CF_ACCESS_CLIENT_SECRET='your Client Secret'
+export CF_ACCESS_READINESS_ORIGIN=https://observatory.example.com
+bunx void deploy --platform cloudflare
+```
+
+This creates the D1 database, applies the migrations in `db/migrations/`, uploads the Worker and connects the hostname. If it times out while the new hostname is still being set up, wait and run the last command again.
+
+**Keep `void.lock.json` and `observatory.config.json`.** The deployment writes the ID of your database to `void.lock.json`. Git ignores both files here, so make your own copy. You need them to update.
+
+Check from outside that the login is in place and the webhook path is open:
+
+```sh
+curl -i https://observatory.example.com/
+# 302 to your Access login page
+curl -i -X POST https://observatory.example.com/webhook/github
+# 401 {"error":"bad signature"}
+```
+
+If the second one also gives 302, the bypass application does not match. Check its path.
+
+### 5. Create your GitHub App
+
+On GitHub, open **Settings** > **Developer settings** > **GitHub Apps** > **New GitHub App**. For an App owned by an organization, start from the organization's settings.
+
+| Field | Value |
+| --- | --- |
+| GitHub App name | Any name not yet taken on GitHub, up to 34 characters |
+| Homepage URL | `https://observatory.example.com` |
+| Webhook | **Active** |
+| Webhook URL | `https://observatory.example.com/webhook/github` |
+| Webhook secret | The value printed in step 4 |
+| Repository permissions | **Issues**, **Metadata** and **Pull requests**, all **Read-only** |
+| Subscribe to events | **Issues**, **Issue comment**, **Pull request**, **Pull request review**, **Pull request review comment**, **Pull request review thread** |
+| Where can this GitHub App be installed? | **Only on this account** for one account. **Any account** for several |
+
+A private App can be installed only on the account that owns it, so choose **Any account** if you want your own account and your organizations together. Anyone on GitHub can then install it, but only events from `allowedAccounts` are recorded. For another account, the Worker keeps just its name and installation ID, and only when it installs, changes or removes the App.
+
+Press **Create GitHub App**. Then open **Install App** in the App's settings, choose **Install** next to each account, and select **All repositories** or the ones you want.
+
+### 6. Check that events arrive
+
+In the App's settings, open **Advanced**. **Recent deliveries** lists what GitHub sent and what the Worker answered.
+
+| Response | Meaning |
+| --- | --- |
+| 200, `"stored":true` | Recorded |
+| 200, `"reason":"duplicate delivery"` | Already recorded. Nothing was added |
+| 202, `"reason":"account not allowed"` | The account is not in `allowedAccounts`. Add it and deploy again |
+| 302 | Access stopped it. Check the bypass application |
+| 401, `"error":"bad signature"` | The webhook secret differs between GitHub and the Worker |
+| 413 | The body is larger than 5 MB |
+| 503 | `GITHUB_WEBHOOK_SECRET` is not set |
+
+Then open an issue in one of the repositories and look at `https://observatory.example.com/`. It should be in the list.
+
+GitHub keeps deliveries for 3 days and does not resend failed ones by itself. After fixing a problem, open the delivery and press **Redeliver**.
+
+### 7. Add the issues you already had
+
+The App only reports what happens after you install it. To add the issues that were open before, run `scripts/backfill-items.ts` once. It needs:
+
+- A private key of your App, to read the issues from GitHub. In the App's settings, create one under **Credentials** > **Key pairs** > **New key**. GitHub downloads a PEM file
+- The App ID, shown in the App's settings
+- [`cf`](https://github.com/cloudflare/cf), Cloudflare's command line tool, to reach the deployed database
+
+```sh
+npm install -g cf
+cf auth login
+
+export GITHUB_APP_ID='your App ID'
+export GITHUB_APP_PRIVATE_KEY_PATH='path to the PEM file'
+bun scripts/backfill-items.ts --remote
+bun scripts/backfill-items.ts --remote --apply
+```
+
+The first run writes nothing to the database. It prints the counts and saves the SQL under `artifacts/backfill-items/`. With `--apply` it also runs the SQL. It only inserts rows that are missing, so you can run it again safely.
+
+| Option | Meaning |
+| --- | --- |
+| `--remote` | Use the deployed database. Without it, the local one |
+| `--state all` | Also add closed issues and all pull requests. The default is `--state open`, open issues only |
+| `--apply` | Write to the database |
+| `--out <dir>` | Where to save the counts and the SQL |
+
+It skips repositories where issues are turned off. It does not correct rows that differ from GitHub. It only reports them.
+
+The Worker never needs the private key. You can delete the key file when you are done.
+
+## Pages
+
+| Address | What it shows |
+| --- | --- |
+| `/` | Open issues and pull requests, up to 300. `/?state=all` includes the rest |
+| `/item?repo=example/app&number=12` | One issue or pull request, with its last 500 events |
+| `/stats` | The last 30 days. Counts of events cover the last 7 days. `/stats?repo=example/app` limits it to one repository |
+
+Times on the pages are in Japan time (UTC+9).
+
+## API
+
+Both endpoints are behind Access like the pages. In a browser where you are logged in, you can open them directly. For scripts, use a service token.
+
+### Reading it from a script
+
+1. Create another service token, as in [step 2](#2-put-cloudflare-access-in-front), and add it to the **Service Auth** policy of the application for the whole hostname
+2. Add its Client ID to `access.apiClientIds` in `observatory.config.json`
+3. [Deploy again](#update)
+
+```sh
+curl "https://observatory.example.com/api/items?repo=example/app&label=bug" \
+  -H "CF-Access-Client-Id: $CLIENT_ID" -H "CF-Access-Client-Secret: $CLIENT_SECRET"
+```
+
+A service token listed in `apiClientIds` can read `/api/` and nothing else. The Worker refuses it on the pages.
+
+### /api/items
+
+`GET /api/items` returns issues and pull requests in their current state, most recently updated first.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `repo` | all | `owner/repo`. Separate several with commas |
+| `state` | `open` | `open`, `closed`, `merged`, `deleted`, `transferred` or `all` |
+| `kind` | `issue` | `issue`, `pr` or `all` |
+| `label` | none | A label name. Repeat it to require all of them: `label=bug&label=urgent` |
+| `assignee` | none | A GitHub user name. Repeat it to require all of them |
+| `body` | off | `body=1` also returns the text |
+| `limit` | `2000` | 1 to 2000 |
+
+```json
+{
+  "items": [
+    {
+      "repo": "example/app",
+      "number": 12,
+      "kind": "issue",
+      "title": "Login fails on Safari",
+      "state": "open",
+      "url": "https://github.com/example/app/issues/12",
+      "author": "example",
+      "labels": ["bug"],
+      "assignees": [],
+      "created_at": "2026-12-01T00:00:00Z",
+      "updated_at": "2026-12-02T00:00:00Z",
+      "closed_at": null
+    }
+  ],
+  "count": 1,
+  "truncated": false
+}
+```
+
+There are no further pages. When more rows match than `limit`, `truncated` is `true`, so narrow the filter. `labels` and `assignees` are `null` when their content has not arrived yet.
+
+### /api/links
+
+`GET /api/links` returns how pull requests and issues are connected. It reads the text of each pull request.
+
+| Request | Returns |
+| --- | --- |
+| `/api/links?issue=12&repo=example/app` | The pull requests that mention this issue |
+| `/api/links?pr=example/app%2334` | The issues this pull request mentions. `%23` is `#` |
+
+`repo` can be left out if you set `links.defaultIssueRepo`. Otherwise the answer is 400.
+
+```json
+{
+  "issue": { "repo": "example/app", "number": 12 },
+  "prs": [
+    {
+      "repo": "example/app",
+      "number": 34,
+      "kind": "closes",
+      "title": "Fix login on Safari",
+      "state": "merged",
+      "url": "https://github.com/example/app/pull/34",
+      "updated_at": "2026-12-03T00:00:00Z"
+    }
+  ]
+}
+```
+
+| `kind` | When |
+| --- | --- |
+| `closes` | After a word such as `Closes`, `Fixes` or `Resolves` |
+| `refs` | After `Refs` or `Ref`, or alone on a line |
+| `mention` | Anywhere else in the text |
+
+`owner/repo#12` and issue URLs count everywhere. A bare `#12` counts only after one of those words, because elsewhere it is often a pull request number. To count it in the rest of the text too, add the repository to `links.bareRefRepos`. A number right after `PR` or `pull request` is still skipped.
+
+Only pull requests whose webhook has arrived are included. The backfill script does not add links.
+
+## Asking Yonabe for a pull request
+
+[Yonabe](https://github.com/konaito/yonabe) runs Claude Code in your own Cloudflare account and can turn an issue into a pull request. With this connection, you put the label `yonabe` on an issue, from your phone for example, and Yonabe starts. Skip this section if you do not use it.
+
+1. In Yonabe, follow [Fixing an issue through the API](https://github.com/konaito/yonabe#fixing-an-issue-through-the-api). You get an API token, and the Client ID and Client Secret of a service token
+2. Add your Yonabe and the people who may start it to `observatory.config.json`:
+
+   ```json
+   "yonabe": { "url": "https://yonabe.example.com", "senders": ["example"] }
+   ```
+
+3. Store the three values in the Worker. Each command asks for the value:
+
+   ```sh
+   bunx void secret put YONABE_ACCESS_CLIENT_ID
+   bunx void secret put YONABE_ACCESS_CLIENT_SECRET
+   bunx void secret put YONABE_API_TOKEN
+   ```
+
+   To use a model other than Yonabe's default, also set `YONABE_MODEL`, for example to `claude-haiku-5-5`
+4. [Deploy again](#update)
+5. Create the label in each repository. This uses your own login of the [GitHub CLI](https://cli.github.com), because the App cannot write:
+
+   ```sh
+   bun scripts/yonabe-label.ts example/app
+   ```
+
+   `bun scripts/yonabe-label.ts --list` shows the repositories the App can see and whether they have the label. It needs the App ID and the private key from [step 7](#7-add-the-issues-you-already-had). `--limit N` changes how many it shows from 30
+
+A run starts only when someone in `senders` adds the label to an open issue. Other labels, pull requests and closed issues do not start one. To ask again, remove the label and add it again.
+
+The result appears on the issue's page: whether Yonabe accepted it, the reason if not, the run and the pull request. When Yonabe cannot be reached or answers with a 5xx error, the Worker tries up to 3 times. It does not retry other errors.
+
+## Settings
+
+Edit `observatory.config.json`, then [deploy again](#update). An unknown key or a wrong value stops the deployment with an error.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Worker name. If you change it after installing, you get a second Worker |
+| `allowedAccounts` | required | GitHub users and organizations to record |
+| `accountId` | none | Cloudflare account ID |
+| `domain` | none | Your hostname. Without it, the Worker uses workers.dev, which we have not tested |
+| `workersSubdomain` | none | The part before `.workers.dev` in your account. Not needed with `domain` |
+| `database` | same as `name` | D1 database name |
+| `access.teamDomain`, `access.aud` | none | Your Access team and application. Without `access`, the Worker gets no public address at all |
+| `access.apiClientIds` | none | Client IDs of the service tokens that may read `/api/` |
+| `yonabe.url` | none | Address of your Yonabe |
+| `yonabe.senders` | none | GitHub users whose `yonabe` label starts a run. Required with `yonabe.url` |
+| `repoAliases` | none | Repositories you renamed. Each entry has `stored`, the name already in the database, and `shown`, the new name |
+| `links.defaultIssueRepo` | none | Repository used by `/api/links?issue=` when `repo` is missing |
+| `links.bareRefRepos` | none | Repositories where a bare `#12` in a pull request counts as an issue. See [/api/links](#apilinks) |
+| `links.ignoredPrefixes` | none | Words that stop the next `#12` from counting, for example the name of another tracker |
+
+When you rename a repository on GitHub, events arrive under the new name and no longer join the old rows. Add an entry to `repoAliases` to keep them together. Both names then work in addresses and in the API.
+
+Secrets are not in this file. They are stored in the Worker with `bunx void secret put`:
+
+| Name | Needed |
+| --- | --- |
+| `GITHUB_WEBHOOK_SECRET` | Always |
+| `YONABE_ACCESS_CLIENT_ID`, `YONABE_ACCESS_CLIENT_SECRET`, `YONABE_API_TOKEN` | For Yonabe |
+| `YONABE_MODEL` | Optional, for Yonabe |
+
+## What is stored
+
+Everything is in one D1 database in your Cloudflare account.
+
+| Table | Content |
+| --- | --- |
+| `events` | Every delivery from your accounts, one row each, with its full body up to 900 KB |
+| `items` | The current state of each issue and pull request |
+| `item_meta` | Labels, assignees and text |
+| `links` | Which pull request mentions which issue |
+| `yonabe_requests` | What was asked of Yonabe, and the result |
+| `foreign_installations` | Name and installation ID of other accounts that installed the App |
+
+- This includes titles, texts and comments from your private repositories
+- Nothing is deleted automatically. Deleting an issue on GitHub marks it `deleted` here, but its content stays. The same goes for uninstalling the App
+- `events` keeps growing. A D1 database can hold 500 MB on the free plan and 10 GB on Workers Paid
+
+## Cost
+
+From Cloudflare's pages for [Workers](https://developers.cloudflare.com/workers/platform/pricing/), [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/), [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) and [Zero Trust](https://www.cloudflare.com/plans/zero-trust-services/), as of December 2026:
+
+| | Free | Workers Paid |
+| --- | --- | --- |
+| Base price | $0 | From $5 a month |
+| Worker requests | 100,000 a day | 10 million a month included |
+| Worker CPU time | 10 ms for each request | 30 million ms a month included |
+| D1 rows read | 5 million a day | 25 billion a month included |
+| D1 rows written | 100,000 a day | 50 million a month included |
+| D1 storage | 5 GB in total, 500 MB for each database | 5 GB included, 10 GB for each database |
+| Zero Trust | $0 for up to 50 users | The same |
+
+- One delivery is one Worker request. It writes several rows, because D1 counts index entries too
+- On the free plan, D1 refuses queries after the daily limit until 00:00 UTC. Deliveries that fail in that time are not resent by themselves
+- We have not measured whether the free plan is enough, in particular its 10 ms of CPU time for large deliveries
+- The domain itself and Yonabe are separate
+
+## Security
+
+- **The default is closed.** Without `access` in the settings, the Worker gets no public address. If the login token is missing, expired or for another application, the Worker refuses the request, even if Access let it through
+- **The webhook path is open to the internet.** It records only requests with a valid `X-Hub-Signature-256`. Anyone who knows your webhook secret can write false events, so treat it like a password
+- **The App can only read** issues, pull requests and metadata. Its private key can read all of them in every account that installed the App. Keep it off the server and out of the repository
+- **Who can log in** is decided by the Access policy, not by this app. Everyone it lets in sees everything, including private repositories
+- A service token outside `apiClientIds` reaches only Void's health check under `/__void/`
+
+## Update
+
+```sh
+git pull
+bun install
+export CF_ACCESS_CLIENT_ID='your Client ID'
+export CF_ACCESS_CLIENT_SECRET='your Client Secret'
+export CF_ACCESS_READINESS_ORIGIN=https://observatory.example.com
+bunx void deploy --platform cloudflare
+```
+
+Run the same commands, without `git pull`, after changing the settings. New migrations are applied during the deployment. If the new version does not answer, Void puts the previous one back, but it does not undo migrations.
+
+To update from another computer, copy `observatory.config.json` and `void.lock.json` there first.
+
+## Remove
+
+`void project delete` does not remove anything from Cloudflare, so do it by hand, in this order:
+
+1. On GitHub, open the App's settings > **Advanced** > **Delete GitHub App**. This also uninstalls it from every account
+2. In the Cloudflare dashboard, delete the Worker, then the D1 database. Both have the name from your settings. The collected data is gone after that
+3. In Zero Trust, delete the two Access applications and the service tokens
+4. On your computer, delete the folder and the App's private key. `artifacts/` can contain texts from your issues
+
+If you used Yonabe, delete its API token and service token there too.
+
+## Limits
+
+- Deliveries larger than 5 MB are refused. For those over 900 KB, the state is updated but the body is not kept
+- Deliveries that fail are lost unless you press **Redeliver** within 3 days
+- The pages are in Japanese and in Japan time. There is no setting for either
+- Not tested: Workers Free, workers.dev instead of your own domain, a Cloudflare account that has never used Workers or Zero Trust, and following this page from the beginning on a new account
+
+## Development
+
+You need neither a Cloudflare account nor a GitHub App to run it on your computer.
+
+```sh
+bun install
+printf 'DEV_NO_AUTH=1\nGITHUB_WEBHOOK_SECRET=local-test-secret\n' > .env
+bunx void db migrate
+bun run dev    # http://127.0.0.1:5317
+```
+
+In another terminal, send a sample event and reload the page:
+
+```sh
+WEBHOOK_SECRET=local-test-secret bun scripts/send-webhook.ts \
+  http://127.0.0.1:5317/webhook/github issues test/fixtures/issues-opened.json
+```
+
+The samples come from the account `example`. If you already have an `observatory.config.json` without it, the answer is 202 and nothing is recorded.
+
+```sh
+bun test
+bun run typecheck
+```
+
+`DEV_NO_AUTH` works only on localhost, and `.env` is never deployed. After changing `db/schema.ts`, run `bunx void db generate` and commit the new migration. Do not edit existing ones.
+
+## License
+
+[MIT](LICENSE)

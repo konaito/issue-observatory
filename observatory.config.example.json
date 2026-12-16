@@ -1,0 +1,20 @@
+{
+  "name": "issue-observatory",
+  "accountId": "00000000000000000000000000000000",
+  "domain": "observatory.example.com",
+  "workersSubdomain": "example",
+  "database": "issue-observatory",
+  "access": {
+    "teamDomain": "https://example.cloudflareaccess.com",
+    "aud": "0000000000000000000000000000000000000000000000000000000000000000",
+    "apiClientIds": []
+  },
+  "allowedAccounts": ["example"],
+  "yonabe": { "url": "https://yonabe.example.com", "senders": ["example"] },
+  "repoAliases": [{ "stored": "example/old-name", "shown": "example/new-name" }],
+  "links": {
+    "defaultIssueRepo": "example/new-name",
+    "bareRefRepos": ["example/new-name"],
+    "ignoredPrefixes": ["oldtracker"]
+  }
+}

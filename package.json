@@ -1,0 +1,24 @@
+{
+  "name": "issue-observatory",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Collect issue and pull request webhooks from your own GitHub App into your own Cloudflare account. Unofficial.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "postinstall": "void prepare",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hono": "^4",
+    "jose": "^6.2.17"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "typescript": "5",
+    "vite": "^8.3.8",
+    "void": "1.14.0"
+  }
+}
